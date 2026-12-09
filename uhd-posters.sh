@@ -1,7 +1,8 @@
 #!/bin/sh
 # Stamp assets/images/uhd.png across the top of every 4K movie poster in Plex, upload it as the poster and lock it.
 # Stamped movies get the label overlay-4k so re-runs skip them; the original stays under Edit -> Poster.
-# Env: PLEX_ADDRESS, PLEX_TOKEN, ONLY=<ratingKey> (stamp just that movie, skipping the 4K check)
+# Env: PLEX_ADDRESS, PLEX_TOKEN, ONLY=<ratingKey> (stamp just that movie, skipping the 4K check),
+#      RESTAMP=1 (redo already stamped movies from their original poster)
 set -eu
 cd "$(dirname "$0")"
 : "${PLEX_ADDRESS:?PLEX_ADDRESS is required}"
@@ -20,13 +21,26 @@ stamp() {
 	jq -r --arg l "$LABEL" '.MediaContainer.Metadata[0] | [any(.Label[]?; (.tag | ascii_downcase) == $l), .librarySectionID, .thumb, .title] | @tsv' \
 		"$TMP/meta.json" > "$TMP/row" || return 1
 	IFS="$TAB" read -r stamped sec thumb title < "$TMP/row"
-	if [ "$stamped" = true ]; then log "Already stamped: $title"; return 0; fi
-	log "Stamping: $title"
+	if [ "$stamped" = true ]; then
+		if [ -z "${RESTAMP:-}" ]; then log "Already stamped: $title"; return 0; fi
+		# current poster already has the badge: go back to the first poster we didn't upload
+		thumb=$(plex "library/metadata/$key/posters" | jq -r '[.MediaContainer.Metadata[]? | select(.ratingKey | startswith("upload://") | not)][0].key // empty') || return 1
+		[ -n "$thumb" ] || { log "No original poster for: $title"; return 1; }
+		log "Restamping: $title"
+	else
+		log "Stamping: $title"
+	fi
 
-	plex "${thumb#/}" -o "$TMP/poster" || return 1
-	# badge on top pushes the poster down; trim the bottom back to the original size so the aspect ratio stays
+	case $thumb in
+		http*) curl -fsS --retry 2 "$thumb" -o "$TMP/poster" ;;
+		*) plex "${thumb#/}" -o "$TMP/poster" ;;
+	esac || return 1
+	# badge on top, whole poster shrunk into the space below it (black side bars), so nothing gets cropped
 	size=$(magick identify -format %wx%h "$TMP/poster") || return 1
-	magick \( assets/images/uhd.png -resize "${size%x*}x" \) "$TMP/poster" -append -crop "$size+0+0" +repage -quality 92 "$TMP/out.jpg" || return 1
+	w=${size%x*} h=${size#*x}
+	magick assets/images/uhd.png -resize "${w}x" "$TMP/badge.png" || return 1
+	rest="${w}x$((h - $(magick identify -format %h "$TMP/badge.png")))"
+	magick "$TMP/badge.png" \( "$TMP/poster" -resize "$rest" -background black -gravity center -extent "$rest" \) -append -quality 92 "$TMP/out.jpg" || return 1
 	plex "library/metadata/$key/posters" -X POST --data-binary @"$TMP/out.jpg" > /dev/null || return 1
 
 	# lock the poster and set labels in one edit; Plex replaces the label list, so resend the existing ones
